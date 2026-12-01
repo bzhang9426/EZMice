@@ -3,7 +3,7 @@
 ZeTV (Sleeptest 2.2) — well-plate recording, stimulus, control, and per-well motion scoring.
 
 Behavior: Records a plate assay, pulses an Arduino from a stimulus schedule featuring
-   multicolored LEDs / solenoids, and optionally writes a motion index for each 
+   multicolored LEDs / solenoids, and optionally writes a motion index for each
    of the 96 wells. Short assays run at 30 fps; Extended assays run at 2 fps and
    key the Arduino off the clock minute.
 
@@ -184,7 +184,7 @@ class EZMiceApp:
         self.coord_entries.append(ttk.Entry(self.master, textvariable=self.bl_y))
         self.coord_entries.append(ttk.Entry(self.master, textvariable=self.br_x))
         self.coord_entries.append(ttk.Entry(self.master, textvariable=self.br_y))
-    
+
     def toggle_coords(self):
         """
         B: Shows or hides the eight manual corner entries. When Manual is on,
@@ -218,6 +218,10 @@ class EZMiceApp:
         ])
         matrix = cv2.getPerspectiveTransform(self.plate_corners, dst_pts)
         return cv2.warpPerspective(img, matrix, (self.target_width, self.target_height))
+
+    def auto_zoom(self):
+        x_offset, y_offset, width, height = cv2.boundingRect(self.plate_corners)
+        return (x_offset, y_offset, width, height)
 
     def build_stim_dic(self):
         """
@@ -459,9 +463,8 @@ class EZMiceApp:
                         "AeEnable": False,
                         "ExposureTime": int(self.shutter),
                         "AnalogueGain": 1.0,
+                        "ScalerCrop": self.auto_zoom()
                     }))
-                #camera.zoom = (0.39, 0.3, 0.25, 0.25)
-
                 self.run_arduino()
                 #time.sleep(2)
 
@@ -501,6 +504,17 @@ class EZMiceApp:
             self.recording = False
             self.master.after(0, lambda: self.record_button.config(text='Record & Analyze'))
 
+    def update_corners(self):
+        corner_vars = [
+            (self.tl_x,self.tl_y),
+            (self.tr_x,self.tr_y),
+            (self.br_x,self.br_y),
+            (self.bl_x,self.bl_y),
+        ]
+        for (var_x, var_y), (x,y) in zip(corner_vars,self.plate_corners):
+            var_x.set(int(x))
+            var_y.set(int(y))
+
     def find_plate_corners(self, gray):
         """
         B: Finds largest quadrilateral object in frame (e.g. the well plate)
@@ -527,6 +541,8 @@ class EZMiceApp:
         overlay = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
         if self.manual_cal.get():
             self.plate_corners = np.float32([[self.tl_x.get(), self.tl_y.get()], [self.tr_x.get(), self.tr_y.get()], [self.br_x.get(), self.br_y.get()], [self.bl_x.get(), self.bl_y.get()]])
+            manual_quad = self.plate_corners.astype(np.int32)
+            cv2.drawContours(overlay, [manual_quad], -1, (0, 255, 0), 4)
             return overlay
         blurred = cv2.GaussianBlur(gray, (15,15), 0)
         # alpha > 1 stretches contrast so the plate rim separates from the bench.
@@ -538,13 +554,13 @@ class EZMiceApp:
 
         contours1, _ = cv2.findContours(edged1.copy(), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         # Thick white redraw turns a broken rim into a solid band for the close.
-        cv2.drawContours(edged1, contours1, -1, 255, 10)
+        cv2.drawContours(edged1, contours1, -1, 255, 8)
 
         kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (7,7))
         closed_mask = cv2.morphologyEx(edged1, cv2.MORPH_CLOSE, kernel)
 
         edged2 = cv2.Canny(closed_mask, 20, 50)
-        contours2, _ = cv2.findContours(edged2.copy(), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        contours2, _ = cv2.findContours(edged2.copy(), cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
         contours = sorted(contours2, key=cv2.contourArea, reverse=True)
         for c in contours:
             convex = cv2.convexHull(c)
@@ -553,7 +569,7 @@ class EZMiceApp:
             approx = cv2.approxPolyDP(convex, 0.02*peri, True)
             cv2.drawContours(overlay, [convex], -1, (0, 0, 255), 4)
             cv2.drawContours(overlay, [approx], -1, (0, 255, 0), 4)
-            cv2.drawContours(overlay, contours, -1, (255, 0, 0), 4)
+            cv2.drawContours(overlay, c, -1, (255, 0, 0), 4)
 
             if len(approx) == 4:
                 # (4, 1, 2) from approxPolyDP -> (4, 2) for getPerspectiveTransform.
@@ -561,6 +577,7 @@ class EZMiceApp:
                 print("Successfully found plate corners.")
                 self.plate_corners = self.order_points(pts)
                 print(self.plate_corners)
+                self.update_corners()
                 return overlay
 
         # Detection missed. Callers keep using the corners already on self.
@@ -651,8 +668,11 @@ class EZMiceApp:
             # Binary motion mask, written beside the source MP4. Single-channel,
             # so frames go to the writer as they are with no BGR conversion.
             fourcc = cv2.VideoWriter_fourcc(*'XVID')
+            fourcc2 = cv2.VideoWriter_fourcc(*'mp4v')
             analysis_path = video_path.replace(".mp4", ".avi")
+            zoom_path = analysis_path.replace("Chamber","Zoom")
             analysis_writer = cv2.VideoWriter(analysis_path, fourcc, self.frame_rate, (self.target_width,self.target_height), isColor=False)
+            zoom_writer = cv2.VideoWriter(zoom_path, fourcc, self.frame_rate, (self.target_width,self.target_height), isColor=False)
 
             frame_idx = 0
             while cap.isOpened():
@@ -664,13 +684,15 @@ class EZMiceApp:
                 current_time = frame_idx / fps
 
                 gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                warp_frame = self.apply_warp(gray)
+                warp_frame = self.apply_warp(gray) ###gray
 
                 # Pixels that changed by more than 25 gray levels become the mask.
                 diff = cv2.absdiff(warp_frame, prev_warp)
                 _, thresh = cv2.threshold(diff, 25, 255, cv2.THRESH_BINARY)
 
                 analysis_writer.write(thresh)
+                zoom_writer.write(warp_frame)
+
 
                 row_data = [frame_idx, round(current_time, 3)]
                 for r, c, x1, y1, x2, y2 in well_boxes:
@@ -680,6 +702,7 @@ class EZMiceApp:
                 writer.writerow(row_data)
                 prev_warp = warp_frame
         analysis_writer.release()
+        zoom_writer.release()
         cap.release()
         self.master.after(0, lambda: self.info_label.config(text=f"Analysis complete! Saved: {os.path.basename(output_csv_path)}"))
 
@@ -818,7 +841,7 @@ class EZMiceApp:
 
             overlay = self.find_plate_corners(gray)
             warped = self.apply_warp(overlay)
-
+            
             # Inset grid: 8 rows need 9 lines, 12 columns need 13. The step is
             # (target - 2*margin) so the outer lines sit margin pixels inward.
             row_step = (self.target_height-2*self.pmarg_y) / 8.0
@@ -832,7 +855,7 @@ class EZMiceApp:
                 x = int(c * col_step) + self.pmarg_x
                 cv2.line(warped, (x, 0), (x, self.target_height), (0, 150, 255 if c%12==0 else 0), 2)
 
-            cv2.imwrite(preview_path, overlay) #####warped
+            cv2.imwrite(preview_path, warped) #####warped
             pil_img = Image.open(preview_path).resize((640,400), Image.LANCZOS)
 
             for path in (image_path, preview_path):
