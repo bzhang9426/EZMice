@@ -89,9 +89,9 @@ class EZMiceApp:
         self.signal_delay = 2
 
         # Source-image corners (TL, TR, BR, BL) and the rectangle they warp into.
-        self.plate_corners = np.float32([[100, 100], [1196, 100], [1196, 872], [100, 872]])
-        self.target_width = 600
-        self.target_height = 400
+        self.plate_corners = None
+        self.target_width = 1456
+        self.target_height = 1088
 
         # Video processing toggle:
         self.processing_on = False
@@ -210,18 +210,46 @@ class EZMiceApp:
         R: Warped image with the target size and the same number of channels as img.
         P: img — BGR or single-channel frame that contains plate_corners.
         """
-        dst_pts = np.float32([
-            [0, 0],
-            [self.target_width, 0],
-            [self.target_width, self.target_height],
-            [0, self.target_height]
-        ])
-        matrix = cv2.getPerspectiveTransform(self.plate_corners, dst_pts)
-        return cv2.warpPerspective(img, matrix, (self.target_width, self.target_height))
+        h, w = img.shape[:2]
+        cx, cy = w / 2.0, h / 2.0
+        radius = np.sqrt(cx**2 + cy**2)
 
+        # Internal lens correction parameters
+        k1 = -0.3   # Primary radial correction (negative pulls outward bulge inward)
+        k2 = 0.05   # Secondary edge correction (fine-tunes far corners)
+        zoom = 1.0  # Reduce slightly (e.g., 0.85) to crop out black edges
+
+        # Create a grid of (x, y) coordinates
+        y, x = np.indices((h, w), dtype=np.float32)
+
+        # Normalize coordinates relative to the center
+        dx = x - cx
+        dy = y - cy
+        distance = np.sqrt(dx**2 + dy**2)
+        r = distance / radius
+
+        # Polynomial radial lens distortion factor
+        r2 = r**2
+        factor = (1.0 + k1 * r2 + k2 * (r2**2)) * zoom
+
+        # Map back to image coordinates
+        map_x = (cx + dx * factor).astype(np.float32)
+        map_y = (cy + dy * factor).astype(np.float32)
+
+        # Remap the image
+        warped = cv2.remap(img, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+        return warped
+    
     def auto_zoom(self):
+        if self.plate_corners is None:
+            return (0, 0, 1456, 1088)
         x_offset, y_offset, width, height = cv2.boundingRect(self.plate_corners)
         return (x_offset, y_offset, width, height)
+
+    def center_zoom(self):
+        width, height = self.auto_zoom()[-2:]
+        #height += 10
+        return ((1456-int(width))//2, (1088-int(height))//2, width, height)
 
     def build_stim_dic(self):
         """
@@ -463,7 +491,7 @@ class EZMiceApp:
                         "AeEnable": False,
                         "ExposureTime": int(self.shutter),
                         "AnalogueGain": 1.0,
-                        "ScalerCrop": self.auto_zoom()
+                        "ScalerCrop": self.center_zoom()
                     }))
                 self.run_arduino()
                 #time.sleep(2)
@@ -567,15 +595,16 @@ class EZMiceApp:
             peri = cv2.arcLength(c, True)
             # 2% of the perimeter: tight enough to keep corners, loose enough for a rim.
             approx = cv2.approxPolyDP(convex, 0.02*peri, True)
-            cv2.drawContours(overlay, [convex], -1, (0, 0, 255), 4)
-            cv2.drawContours(overlay, [approx], -1, (0, 255, 0), 4)
-            cv2.drawContours(overlay, c, -1, (255, 0, 0), 4)
 
             if len(approx) == 4:
                 # (4, 1, 2) from approxPolyDP -> (4, 2) for getPerspectiveTransform.
                 pts = approx.reshape(4, 2).astype(np.float32)
                 print("Successfully found plate corners.")
                 self.plate_corners = self.order_points(pts)
+                #cv2.drawContours(overlay, [convex], -1, (0, 0, 255), 4)
+                cv2.drawContours(overlay, [approx], -1, (0, 255, 0), 4)
+                cv2.rectangle(overlay,self.center_zoom()[:2],(self.center_zoom()[0]+self.center_zoom()[2],self.center_zoom()[1]+self.center_zoom()[3]),(255,0,0),4)
+                #cv2.drawContours(overlay, c, -1, (255, 0, 0), 4)
                 print(self.plate_corners)
                 self.update_corners()
                 return overlay
@@ -824,6 +853,7 @@ class EZMiceApp:
                     "AeEnable": False,
                     "ExposureTime": self.shutter,
                     "AnalogueGain": 1.0,
+                    "ScalerCrop": self.center_zoom()
                 })
                 print(self.shutter)
                 print(metadata["AnalogueGain"])      # gain auto exposure chose; recording locks 1.0
@@ -838,24 +868,27 @@ class EZMiceApp:
             if gray is None:
                 self.master.after(0, lambda: messagebox.showerror("Error", "Failed to load calibration image."))
                 return
+            if self.plate_corners is None:
+                overlay = self.find_plate_corners(gray)
+            else:
+                warped = self.apply_warp(gray)
 
-            overlay = self.find_plate_corners(gray)
-            warped = self.apply_warp(overlay)
-            
-            # Inset grid: 8 rows need 9 lines, 12 columns need 13. The step is
-            # (target - 2*margin) so the outer lines sit margin pixels inward.
-            row_step = (self.target_height-2*self.pmarg_y) / 8.0
-            col_step = (self.target_width-2*self.pmarg_x)/ 12.0
+                # Inset grid: 8 rows need 9 lines, 12 columns need 13. The step is
+                # (target - 2*margin) so the outer lines sit margin pixels inward.
+                row_step = (self.target_height-2*self.pmarg_y) / 8.0
+                col_step = (self.target_width-2*self.pmarg_x)/ 12.0
 
-            for r in range(9):
-                y = int(r * row_step) + self.pmarg_y
-                cv2.line(warped, (0, y), (self.target_width, y), (0, 150, 255 if r%8==0 else 0), 2)
+                for r in range(9):
+                    y = int(r * row_step) + self.pmarg_y
+                    cv2.line(warped, (0, y), (self.target_width, y), (0, 150, 255 if r%8==0 else 0), 2)
 
-            for c in range(13):
-                x = int(c * col_step) + self.pmarg_x
-                cv2.line(warped, (x, 0), (x, self.target_height), (0, 150, 255 if c%12==0 else 0), 2)
+                for c in range(13):
+                    x = int(c * col_step) + self.pmarg_x
+                    cv2.line(warped, (x, 0), (x, self.target_height), (0, 150, 255 if c%12==0 else 0), 2)
 
-            cv2.imwrite(preview_path, warped) #####warped
+                overlay = warped
+
+            cv2.imwrite(preview_path, overlay) #####warped
             pil_img = Image.open(preview_path).resize((640,400), Image.LANCZOS)
 
             for path in (image_path, preview_path):
