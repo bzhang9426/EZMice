@@ -1,6 +1,6 @@
+import csv
 import cv2
 import numpy as np
-import csv
 from scipy import ndimage
 
 
@@ -24,7 +24,12 @@ class VideoAnalyzer:
         self.k1, self.k2, self.zoom = k1, k2, zoom
 
         # Compute homography from undistorted plate corners -> target rectangle
-        undist_corners = self._raw_to_undistort_vec(np.array(raw_plate_corners, dtype=np.float32))
+        if raw_plate_corners is None:
+            final_plate_corners = self.find_plate_corners()  # Attempt to auto-detect corners if not provided
+        else:
+            final_plate_corners = raw_plate_corners
+        final_plate_corners = np.array(final_plate_corners, dtype=np.float32).reshape(4, 2)
+        undist_corners = self._raw_to_undistort_vec(np.array(final_plate_corners, dtype=np.float32))
         dst_rect = np.array([
             [0, 0],
             [self.target_w, 0],
@@ -52,7 +57,38 @@ class VideoAnalyzer:
                 y2 = self.pmarg_y + (r + 1) * row_step
                 well_boxes.append((r, c, x1, y1, x2, y2))
         return well_boxes
+    
+    def find_plate_corners(self, frame=None):
+        """Detects the 4 corners of the 96-well plate in raw camera coordinates."""
+        if frame is None:
+            self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+            ret, frame = self.cap.read()
+            self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)  # Rewind to Frame 0
+            if not ret:
+                raise ValueError(f"Could not read frame from {self.video_path}")
 
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        _, thresh = cv2.threshold(gray, 60, 255, cv2.THRESH_BINARY_INV)  # Invert for white plate on dark background
+        contours, _ = cv2.findContours(thresh, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+        sorted_contours = sorted(contours, key=cv2.contourArea, reverse=True)
+
+        # Find the largest contour which should correspond to the plate
+        largest_contour = sorted_contours[1] if len(sorted_contours) > 1 else sorted_contours[0]
+
+        epsilon = 0.02 * cv2.arcLength(largest_contour, True)
+        approx_corners = cv2.approxPolyDP(largest_contour, epsilon, True)
+
+        if len(approx_corners) != 4:
+            raise ValueError("Could not detect exactly 4 corners of the plate.")
+
+        # Sort corners in order: top-left, top-right, bottom-right, bottom-left
+        sorted_corners = sorted(approx_corners.reshape(-1, 2), key=lambda x: (x[1], x[0]))
+        top_corners = sorted(sorted_corners[:2], key=lambda x: x[0])  # Sort top two by x
+        bottom_corners = sorted(sorted_corners[2:], key=lambda x: x[0])  # Sort bottom two by x
+        ordered_corners = np.array([top_corners[0], top_corners[1], bottom_corners[1], bottom_corners[0]], dtype=np.float32)
+        print(ordered_corners.tolist())
+        return ordered_corners
+    
     def _raw_to_undistort_vec(self, pts):
         """Vectorized radial undistortion: raw (N, 2) -> undistorted (N, 2)."""
         dx = pts[:, 0] - self.cx # Isolate and normalize x-coords relative to center
@@ -80,7 +116,7 @@ class VideoAnalyzer:
         r2 = (dx**2 + dy**2) / (self.radius**2)
         factor = (1.0 + self.k1 * r2 + self.k2 * (r2**2)) * self.zoom
         return np.column_stack([self.cx + dx * factor, self.cy + dy * factor]).astype(np.float32)
-    
+
     def _build_raw_label_matrix(self):
         """Projects the 96 rectified well boxes backward into raw camera coordinates."""
         border_rect = np.array([
@@ -91,7 +127,7 @@ class VideoAnalyzer:
         ], dtype=np.float32).reshape(-1, 1, 2) # Target border for undistorted plate rectangle
         border_undist = cv2.perspectiveTransform(border_rect, self.H_inv).reshape(-1, 2) # Map target rectangle back to undistorted plate coordinates (tilted, but no fisheye)
         border_raw = self._undistort_to_raw_vec(border_undist) # Map tilted rectangle back to distorted plate coordinates (tilted and fisheye)
-        
+
         # Compute the bounding box of the distorted plate rectangle in raw camera coordinates
         x0, y0, bw, bh = cv2.boundingRect(border_raw.astype(np.int32))
         x0, y0 = max(0, x0), max(0, y0)
@@ -132,12 +168,88 @@ class VideoAnalyzer:
         self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)  # Rewind reader to Frame 0
         return np.median(samples, axis=0).astype(np.uint8) ### Finds median brightness of 30 samples, should return blank background plate
 
-    def analyze_and_save_csv(self, output_csv, diff_thresh=25):
+    def write_rect_centroids_video(self, centroids_history, output_path):
+        """Writes a video visualizing per-frame rect_centroids with the static 96-well grid."""
+        out_w = int(round(self.target_w))
+        out_h = int(round(self.target_h))
+        well_labels = [f"{chr(65+r)}{c+1}" for r, c, _, _, _, _ in self.well_boxes]
+
+        # Pre-render the static 96-well grid once so each frame only copies this base image
+        grid_template = np.full((out_h, out_w, 3), 245, dtype=np.uint8)  # Plain light background in rectified target space
+        for idx, (r, c, x1, y1, x2, y2) in enumerate(self.well_boxes):
+            pt1 = (int(round(x1)), int(round(y1)))
+            pt2 = (int(round(x2)), int(round(y2)))
+            cv2.rectangle(grid_template, pt1, pt2, (200, 200, 200), thickness=1)
+            cv2.putText(
+                grid_template,
+                well_labels[idx],
+                (pt1[0] + 4, pt1[1] + 14),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.35,
+                (120, 120, 120),
+                1,
+                cv2.LINE_AA,
+            )
+
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        writer = cv2.VideoWriter(output_path, fourcc, self.fps, (out_w, out_h))
+
+        for rect_centroids in centroids_history:
+            vis_frame = grid_template.copy()
+            for i in range(96):
+                cx_val, cy_val = rect_centroids[i, 0], rect_centroids[i, 1]
+                if not (np.isnan(cx_val) or np.isnan(cy_val)):
+                    cx = int(round(cx_val))
+                    cy = int(round(cy_val))
+                    cv2.circle(vis_frame, (cx, cy), 7, (180, 90, 20), thickness=-1)
+            writer.write(vis_frame)
+
+        writer.release()
+
+    def show_single_dewarped_frame(self, frame_idx=0, window_name="Dewarped Frame"):
+        """Reads a single frame from self.cap, dewarps it into target space, and displays it."""
+        self.cap.set(cv2.CAP_PROP_POS_FRAMES, int(frame_idx))
+        ret, frame = self.cap.read()
+        self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)  # Rewind to Frame 0
+
+        if not ret:
+            print(f"Could not read frame {frame_idx} from {self.video_path}")
+            return
+        
+        out_w = int(round(self.target_w))
+        out_h = int(round(self.target_h))
+
+        # Build a dense pixel grid in target space and map backward to raw camera coordinates
+        # so OpenCV can sample/warp the raw frame cleanly without holes
+        gy, gx = np.mgrid[0:out_h, 0:out_w].astype(np.float32)
+        target_pts = np.column_stack([gx.ravel(), gy.ravel()]).reshape(-1, 1, 2)
+
+        undist_pts = cv2.perspectiveTransform(target_pts, self.H_inv).reshape(-1, 2)
+        raw_pts = self._undistort_to_raw_vec(undist_pts)
+
+        map_x = raw_pts[:, 0].reshape(out_h, out_w).astype(np.float32)
+        map_y = raw_pts[:, 1].reshape(out_h, out_w).astype(np.float32)
+
+        dewarped = cv2.remap(
+            frame,
+            map_x,
+            map_y,
+            interpolation=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=(0, 0, 0),
+        )
+        dewarped = cv2.resize(dewarped, (800, 574), interpolation=cv2.INTER_LINEAR)
+        cv2.imshow(window_name, dewarped)
+        cv2.waitKey(0)
+        cv2.destroyAllWindows()
+
+    def analyze_and_save_csv(self, output_csv, diff_thresh, centroids_video_path=None):
         """Streams through the video, computes 96-well speeds, and writes directly to CSV."""
         bg_model = self.build_background_model(num_samples=30)
         x0, y0, bw, bh = self.crop_box
         well_ids = np.arange(1, 97)
         prev_centroids = None
+        centroids_history = [] if centroids_video_path else None
 
         with open(output_csv, mode='w', newline='') as file:
             writer = csv.writer(file) # Write CSV header and initialize writer
@@ -148,6 +260,7 @@ class VideoAnalyzer:
                 ret, frame = self.cap.read()
                 if not ret:
                     break
+
                 if frame_idx % 100 == 0:
                     print(frame_idx, "/", self.frame_count) # Print progress every 100 frames
                 # 1. Crop & subtract static background
@@ -180,36 +293,58 @@ class VideoAnalyzer:
                 else:
                     speeds = np.zeros(96, dtype=np.float32) # For the first frame, speeds are initialized to zero
 
+                if centroids_history is not None:
+                    centroids_history.append(rect_centroids.copy())  # Save rect_centroids copy for standalone video writer
+
                 prev_centroids = rect_centroids # Update previous centroids for the next frame
                 time_sec = frame_idx / self.fps
                 writer.writerow([frame_idx, f"{time_sec:.2f}"] + [f"{s:.4f}" for s in speeds])
 
         self.cap.release()
+        print(f"Analysis complete. Results saved to {output_csv}")
+        if centroids_video_path and centroids_history is not None:
+            self.write_rect_centroids_video(centroids_history, centroids_video_path)
+
 
 if __name__ == "__main__":
     # 1. Path to your input video
-    video_file = input("Enter the path to your video file: ")
+    video_file = input("Enter the path to your video file: ").strip('"')
+    video_file = r"C:\Users\brian\OneDrive\Desktop\Chamber4_Tagorab_2026-11-25_14-59-00.mp4"
     csv_file = video_file.rsplit('.', 1)[0] + "_speeds.csv"  # Output CSV filename based on input video name
+    centroids_video = video_file.rsplit('.', 1)[0] + "_rect_centroids.mp4"  # Output video filename for rect_centroids
 
     # 2. Raw pixel coordinates (x, y) of the 4 corners of the 96-well plate
     # Order MUST match dst_rect: [Top-Left, Top-Right, Bottom-Right, Bottom-Left]
-    corners = [
-        [0,0],    # Top-Left
-        [1456, 0],   # Top-Right
-        [1456, 1088],   # Bottom-Right
-        [0, 1088]     # Bottom-Left
-    ]
-
+    corners = [[250.0, 150.0], [1310.0, 127.0], [1310.0, 885.0], [268.0, 910.0]]
+    corners = None
+    saved_k1 = 0
     # 3. Initialize the analyzer (adjust k1, k2, zoom if needed for your lens)
-    analyzer = VideoAnalyzer(
-        video_path=video_file,
-        raw_plate_corners=corners,
-        target_size=(1456, 1088),
-        k1=-0.3,
-        k2=0.05,
-        zoom=1.0
-    )
+    for i in range(10):
+        analyzer = VideoAnalyzer(
+            video_path=video_file,
+            raw_plate_corners=corners,
+            target_size=(1456, 1088),
+            k1=-0.01*i,
+            k2=0.001*i,
+            zoom=1.0
+        )
+        analyzer.show_single_dewarped_frame(frame_idx=0, window_name="Dewarped Frame")
+        if (input("Adjusting k1. Enter 'x' to save warping parameters: ") == "x"):
+            saved_k1 = -0.01*i
+            break
 
+    for i in range(10):
+            analyzer = VideoAnalyzer(
+                video_path=video_file,
+                raw_plate_corners=corners,
+                target_size=(1456, 1088),
+                k1=saved_k1,
+                k2=0.001*i,
+                zoom=1.0
+            )
+            analyzer.show_single_dewarped_frame(frame_idx=0, window_name="Dewarped Frame")
+            if (input("Adjusting k2. Enter 'x' to save warping parameters: ") == "x"):
+                break
     # 4. Run analysis and export results
-    analyzer.analyze_and_save_csv(csv_file, diff_thresh=25)
+    analyzer.analyze_and_save_csv(csv_file, diff_thresh=30, centroids_video_path=centroids_video)
     print("Done! Saved to {}".format(csv_file))
